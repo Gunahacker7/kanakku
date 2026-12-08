@@ -15,9 +15,11 @@ import 'calendar.dart';
 import 'capture.dart';
 import 'categories.dart';
 import 'csv_export.dart';
+import 'email_sync.dart';
 import 'insights_data.dart';
 import 'manual.dart';
 import 'money.dart';
+import 'onboarding.dart';
 import 'pdf_export.dart';
 import 'pin.dart';
 import 'recurring.dart';
@@ -782,7 +784,16 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   }
 
   bool _smsOn = false;
+
+  /// v1.3: RECEIVE_SMS (live capture), tracked separately from
+  /// READ_SMS — the two grants are requested and reported apart.
+  bool _liveSmsOn = false;
   bool _notifOn = false;
+
+  /// v1.3: Gmail sync service + the one-shot first-run onboarding
+  /// gate (fresh installs only, once per process).
+  late final EmailSyncService _emailSync = EmailSyncService(_capture);
+  bool _onboardingChecked = false;
   bool _usingReal = false;
   final List<_Entry> _manual = [];
   final List<_Entry> _statement = [];
@@ -872,6 +883,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     KanakkuTheme.hour24 = _settings.timeFormat == '24h';
     widget.onThemePref(_settings.themeMode);
     final sms = await _capture.hasSmsPermission();
+    final liveSms = await _capture.hasLiveSmsPermission();
     final notif = await _capture.isNotificationAccessEnabled();
     _removed.clear();
     try {
@@ -926,11 +938,36 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         _statement.add(_statementEntryFromJson(map));
       }
     } catch (_) {}
+    // v1.3 (spec §2.3): Gmail sync runs BEFORE the load so fresh
+    // alert mail joins this pass. Only when the user turned it on
+    // AND the build is configured; throttled to one sync per
+    // 15 minutes so foreground resumes don't hammer the API.
+    // Failure-safe by design — a failed sync changes nothing.
+    if (_settings.emailSyncOn && _emailSync.isConfigured) {
+      final last = _settings.emailLastSyncAt;
+      final due =
+          last == null ||
+          DateTime.now().difference(
+                DateTime.fromMillisecondsSinceEpoch(last),
+              ) >
+              const Duration(minutes: 15);
+      if (due) {
+        final r = await _emailSync.syncNow();
+        if (r.state == EmailSyncState.connected) {
+          _settings = _settings.copyWith(
+            emailSyncAccount: r.account,
+            emailLastSyncAt: DateTime.now().millisecondsSinceEpoch,
+          );
+          await _capture.saveSettingsJson(encodeSettings(_settings));
+        }
+      }
+    }
     final real = await _capture.loadTransactions();
     final bills = await _capture.loadBills();
     if (!mounted) return;
     setState(() {
       _smsOn = sms;
+      _liveSmsOn = liveSms;
       _notifOn = notif;
       _realCache
         ..clear()
@@ -945,6 +982,35 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     // the Shell only exists unlocked), run the recurring pass and
     // the budget-alert evaluation (spec §3.3/§4.1 triggers).
     await _runPostLoadPipeline();
+    await _maybeShowOnboarding();
+  }
+
+  /// v1.3 first-run onboarding (spec §3): shown once, only on a
+  /// genuinely fresh install whose settings don't yet record it
+  /// done. Double-gated — the native store must be completely
+  /// empty AND no settings document may exist yet — so an
+  /// upgrade with data can never be mistaken for a first run.
+  /// Anyone can reopen it from Settings → Capture.
+  Future<void> _maybeShowOnboarding() async {
+    if (_onboardingChecked) return;
+    _onboardingChecked = true;
+    if (_settings.onboardingDone) return;
+    final rawSettings = (await _capture.loadSettingsJson()).trim();
+    if (rawSettings.isNotEmpty && rawSettings != '{}') return;
+    if (!await _capture.isFreshInstall()) return;
+    if (!mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => OnboardingPage(
+            capture: _capture,
+            settings: _settings,
+            onSettingsChanged: _applySettings,
+          ),
+        ),
+      );
+    });
   }
 
   /// v1.1: the budget-month key (spec §4.2): yyyy-mm of the budget
@@ -2452,6 +2518,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         summary: _summary,
         caps: _caps,
         smsOn: _smsOn,
+        liveSmsOn: _liveSmsOn,
         notifOn: _notifOn,
         usingReal: _usingReal,
         hasStatement: _statement.isNotEmpty,
@@ -2461,7 +2528,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         windowStart: _monthWin.$1,
         windowEnd: _monthWin.$2,
         onEnableSms: () async {
-          if (await _capture.requestSmsPermission()) _refreshCapture();
+          await _capture.requestSmsPermissions();
+          _refreshCapture();
         },
         onEnableNotif: () async {
           await _capture.openNotificationSettings();
@@ -3010,6 +3078,10 @@ class _Home extends StatelessWidget {
   final DailySummary summary;
   final Map<String, double> caps;
   final bool smsOn;
+
+  /// v1.3: RECEIVE_SMS state — drives the capture banner's
+  /// "history only" wording and the SMS chip's live label.
+  final bool liveSmsOn;
   final bool notifOn;
   final bool usingReal;
   final bool hasStatement;
@@ -3050,6 +3122,7 @@ class _Home extends StatelessWidget {
     required this.summary,
     required this.caps,
     required this.smsOn,
+    required this.liveSmsOn,
     required this.notifOn,
     required this.usingReal,
     required this.hasStatement,
@@ -3187,6 +3260,58 @@ class _Home extends StatelessWidget {
             ],
           ),
         ),
+        // v1.3: persistent capture banner. Until SMS capture is
+        // fully on, this stays at the top of Home — the pre-v1.3
+        // app had only a small chip, and a user who never tapped
+        // it silently got no capture at all.
+        if (!smsOn || !liveSmsOn) ...[
+          const SizedBox(height: 14),
+          KCard(
+            padding: const EdgeInsets.all(14),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const KIconTile(
+                  icon: Icons.sms_outlined,
+                  background: KanakkuTheme.tealSoft,
+                  foreground: KanakkuTheme.teal,
+                  size: 40,
+                  iconSize: 20,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Auto-capture is not fully on',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 14,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        !smsOn
+                            ? 'Kanakku cannot see your bank SMS yet, so '
+                                  'expenses will not be added automatically.'
+                            : 'New SMS will not be captured as they '
+                                  'arrive — Kanakku can only read your '
+                                  'history when you open the app.',
+                        style: TextStyle(color: KanakkuTheme.inkSoft),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  onPressed: onEnableSms,
+                  child: const Text('Enable'),
+                ),
+              ],
+            ),
+          ),
+        ],
         // v1.1 budget-alert banner (spec §4.4): today's crossings
         // plus suppressed ones, until dismissed.
         if (bannerLines.isNotEmpty) ...[
@@ -3361,8 +3486,10 @@ class _Home extends StatelessWidget {
                   children: [
                     _CaptureChip(
                       icon: Icons.sms_outlined,
-                      label: smsOn ? 'SMS on' : 'SMS off — tap',
-                      on: smsOn,
+                      label: smsOn
+                          ? (liveSmsOn ? 'SMS on' : 'SMS history only')
+                          : 'SMS off — tap',
+                      on: smsOn && liveSmsOn,
                       onTap: onEnableSms,
                     ),
                     _CaptureChip(
@@ -6234,20 +6361,138 @@ class _SettingsPage extends StatefulWidget {
   State<_SettingsPage> createState() => _SettingsPageState();
 }
 
-class _SettingsPageState extends State<_SettingsPage> {
+class _SettingsPageState extends State<_SettingsPage>
+    with WidgetsBindingObserver {
   late KanakkuSettings _s = widget.settings;
   bool? _pinSet;
 
   /// v1.1: last biometric probe result (spec §5.2 enum as string).
   String? _bioStatus;
 
+  /// v1.3: Capture section state — the two SMS grants apart,
+  /// notification access, store health and the Gmail sync status.
+  bool _smsRead = false;
+  bool _smsLive = false;
+  bool _notifAccess = false;
+  List<String> _corruptDocs = const [];
+  late final EmailSyncService _emailSync = EmailSyncService(widget.capture);
+  EmailSyncStatus? _emailStatus;
+  bool _emailBusy = false;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _load();
   }
 
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  /// Returning from the system notification-listener settings
+  /// must re-read the grant (v1.3, Capture section).
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _loadCaptureStatus();
+  }
+
+  Future<void> _loadCaptureStatus() async {
+    final read = await widget.capture.hasSmsPermission();
+    final live = await widget.capture.hasLiveSmsPermission();
+    final notif = await widget.capture.isNotificationAccessEnabled();
+    final corrupt = await widget.capture.storeCorruptDocs();
+    final email = await _emailSync.status();
+    if (!mounted) return;
+    setState(() {
+      _smsRead = read;
+      _smsLive = live;
+      _notifAccess = notif;
+      _corruptDocs = corrupt;
+      _emailStatus = email;
+    });
+  }
+
+  Future<void> _enableSms() async {
+    await widget.capture.requestSmsPermissions();
+    await _loadCaptureStatus();
+  }
+
+  Future<void> _connectEmail() async {
+    setState(() => _emailBusy = true);
+    final r = await _emailSync.connect();
+    if (!mounted) return;
+    setState(() => _emailBusy = false);
+    if (r.state == EmailSyncState.connected) {
+      await _update(
+        _s.copyWith(
+          emailSyncOn: true,
+          emailSyncAccount: r.account,
+          emailLastSyncAt: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+      _toast(
+        r.added > 0
+            ? 'Gmail connected — ${r.added} alert${r.added == 1 ? '' : 's'} captured.'
+            : 'Gmail connected.',
+      );
+    } else if (r.state == EmailSyncState.error) {
+      _toast('Gmail sign-in failed: ${r.message}');
+    }
+    await _loadCaptureStatus();
+  }
+
+  /// Connected but sync off (e.g. onboarding connected, then the
+  /// toggle was turned off): tapping the row turns sync back on.
+  Future<void> _enableEmailSync() async {
+    await _update(
+      _s.copyWith(
+        emailSyncOn: true,
+        emailSyncAccount: _emailStatus?.account ?? _s.emailSyncAccount,
+      ),
+    );
+    await _syncEmailNow();
+  }
+
+  Future<void> _syncEmailNow() async {
+    setState(() => _emailBusy = true);
+    final r = await _emailSync.syncNow();
+    if (!mounted) return;
+    setState(() => _emailBusy = false);
+    if (r.state == EmailSyncState.connected) {
+      await _update(
+        _s.copyWith(
+          emailSyncAccount: r.account,
+          emailLastSyncAt: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+      _toast(
+        r.added > 0
+            ? '${r.added} new alert${r.added == 1 ? '' : 's'} captured.'
+            : 'Already up to date.',
+      );
+    } else {
+      _toast('Email sync failed: ${r.message}');
+    }
+    await _loadCaptureStatus();
+  }
+
+  Future<void> _disconnectEmail() async {
+    await _emailSync.disconnect();
+    await _update(
+      _s.copyWith(
+        emailSyncOn: false,
+        emailSyncAccount: '',
+        clearEmailLastSyncAt: true,
+      ),
+    );
+    await _loadCaptureStatus();
+  }
+
   Future<void> _load() async {
+    _loadCaptureStatus();
     final set = await widget.capture.pinIsSet();
     if (!mounted) return;
     setState(() => _pinSet = set);
@@ -6999,6 +7244,89 @@ class _SettingsPageState extends State<_SettingsPage> {
               }
             },
           ),
+
+          // ---- 2b. Capture (v1.3) ----------------------------------
+          // The channels that feed auto-capture, each with its own
+          // real status — before v1.3 none of this was visible in
+          // Settings at all, and SMS state was a single Home chip.
+          _section('Capture'),
+          _row(
+            icon: Icons.sms_outlined,
+            title: 'Bank SMS',
+            value: _smsRead && _smsLive
+                ? 'On — history + live capture'
+                : _smsRead
+                ? 'History only — live capture is off'
+                : _smsLive
+                ? 'Live only — history import is off'
+                : 'Off — tap to allow SMS access',
+            onTap: _smsRead && _smsLive ? null : _enableSms,
+          ),
+          _row(
+            icon: Icons.notifications_outlined,
+            title: 'App notifications',
+            value: _notifAccess
+                ? 'On — bank & UPI app alerts are captured'
+                : 'Off — tap to grant notification access',
+            onTap: () async {
+              await widget.capture.openNotificationSettings();
+            },
+          ),
+          _row(
+            icon: Icons.mail_outline,
+            title: 'Email alerts (Gmail)',
+            value: switch (_emailStatus?.state) {
+              EmailSyncState.notConfigured =>
+                'Not configured in this build yet',
+              EmailSyncState.connected =>
+                _s.emailSyncOn
+                    ? 'On — ${_emailStatus!.account} · tap to sync now'
+                    : 'Connected — ${_emailStatus!.account} (sync off)',
+              EmailSyncState.error => 'Sign-in needs attention — tap to retry',
+              _ => 'Off — tap to connect your Gmail',
+            },
+            onTap:
+                _emailStatus?.state == EmailSyncState.notConfigured ||
+                    _emailBusy
+                ? null
+                : (_emailStatus?.state == EmailSyncState.connected
+                      ? (_s.emailSyncOn ? _syncEmailNow : _enableEmailSync)
+                      : _connectEmail),
+          ),
+          if (_emailStatus?.state == EmailSyncState.connected &&
+              _s.emailSyncOn) ...[
+            _row(
+              icon: Icons.link_off_outlined,
+              title: 'Disconnect Gmail',
+              value: 'Stops email sync. Captured alerts stay on this phone.',
+              onTap: _emailBusy ? null : _disconnectEmail,
+            ),
+          ],
+          _row(
+            icon: Icons.auto_awesome_outlined,
+            title: 'Set up auto-capture',
+            value: 'The step-by-step setup for all three channels',
+            onTap: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => OnboardingPage(
+                    capture: widget.capture,
+                    settings: _s,
+                    onSettingsChanged: _update,
+                  ),
+                ),
+              );
+            },
+          ),
+          if (_corruptDocs.isNotEmpty)
+            _row(
+              icon: Icons.warning_amber_rounded,
+              title: 'Stored data needs attention',
+              value:
+                  'Some stored data could not be decrypted on this '
+                  'phone (${_corruptDocs.join(', ')}). A preserved copy '
+                  'is kept on the device; new captures are unaffected.',
+            ),
 
           // ---- 3. Notifications -------------------------------------
           _section('Notifications'),

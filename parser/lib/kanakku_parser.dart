@@ -3,7 +3,9 @@
 /// Parses Indian bank / UPI transaction messages (SMS, app notifications,
 /// email alerts) into structured transactions. Design rules:
 ///  - A message must carry a currency amount AND a debit/credit signal.
-///  - OTP / verification / promo messages are ALWAYS rejected.
+///  - OTP-code / verification / promo messages are ALWAYS rejected.
+///    (A fraud-warning line mentioning OTPs, appended by the bank to
+///    a genuine full-shape alert, is not an OTP message.)
 ///  - Parsing is deterministic regex work that runs fully on-device.
 library kanakku_parser;
 
@@ -37,8 +39,28 @@ class ParsedTransaction {
   });
 
   /// Dedupe key: same spend arriving via SMS + notification + email
-  /// collapses to one entry when amount + account + ref agree.
-  String get dedupeKey =>
+  /// collapses to one entry when amount + direction + account + ref
+  /// agree on the same calendar day.
+  ///
+  /// v1.3: direction and the day are part of the key. Before this,
+  /// the key was amount|account|ref only, so two DISTINCT
+  /// same-amount transactions with no UPI ref — two ₹100 payments,
+  /// or a debit and an equal refund — collapsed into one entry.
+  String get dedupeKey {
+    final d = receivedAt;
+    final day = '${d.year.toString().padLeft(4, '0')}-'
+        '${d.month.toString().padLeft(2, '0')}-'
+        '${d.day.toString().padLeft(2, '0')}';
+    return '${amount.toStringAsFixed(2)}|${direction.name}|'
+        '${accountLast4 ?? ''}|${upiRef ?? ''}|$day';
+  }
+
+  /// Stable identity of this transaction, in the ORIGINAL
+  /// (pre-v1.3) dedupe formula. Entry ids are derived from this —
+  /// never from [dedupeKey] — so a dedupe-key change can never
+  /// resurrect entries the user removed or break the recurring
+  /// engine's stored capture keys. Do not change this formula.
+  String get identityKey =>
       '${amount.toStringAsFixed(2)}|${accountLast4 ?? ''}|${upiRef ?? ''}';
 
   @override
@@ -50,6 +72,17 @@ class ParsedTransaction {
 class KanakkuParser {
   static final _otpSignals = RegExp(
     r'\b(otp|one[\s-]?time password|verification code|do not share|never share)\b',
+    caseSensitive: false,
+  );
+  /// An OTP mention carrying an actual code value ("OTP is 483920",
+  /// "verification code: 123456"). A message like this IS an OTP
+  /// message and is rejected outright — unlike a bare fraud-warning
+  /// line ("Do not share your OTP with anyone"), which several
+  /// banks append to genuine debit/credit alerts (v1.3 narrowing:
+  /// the words alone no longer reject a full-shape transaction).
+  static final _otpCodePattern = RegExp(
+    r'\b(?:otp|one[\s-]?time password|verification code)\b'
+    r'\s*(?:is|:|-)?\s*\d{4,8}\b',
     caseSensitive: false,
   );
   /// Card statement summaries ("Total Amt Due … Ignore if paid") are
@@ -133,8 +166,11 @@ class KanakkuParser {
     DateTime? receivedAt,
   }) {
     if (body.isEmpty) return null;
-    if (_otpSignals.hasMatch(body)) return null;
     if (_statementSignal.hasMatch(body)) return null;
+    // A message carrying an actual OTP code value is an OTP
+    // message, never a transaction — even when it also names an
+    // amount and an account ("OTP is 123456 to debit Rs.500…").
+    if (_otpCodePattern.hasMatch(body)) return null;
     if (_promoSignals.hasMatch(body) && !_debitVerbs.hasMatch(body) && !_creditVerbs.hasMatch(body)) {
       return null;
     }
@@ -152,6 +188,16 @@ class KanakkuParser {
 
     final amount = _num(_currencyAmount.firstMatch(body)?.group(1)) ??
         _num(_amountBeforeVerb.firstMatch(body)?.group(1));
+    final accountLast4 = _account.firstMatch(body)?.group(1);
+    // v1.3: OTP *words* without a code ("Do not share your OTP
+    // with anyone") are fraud warnings appended to genuine alerts.
+    // They reject only when the message lacks the full transaction
+    // shape (amount + direction + account) — direction is already
+    // established above.
+    if (_otpSignals.hasMatch(body) &&
+        (amount == null || accountLast4 == null)) {
+      return null;
+    }
     if (amount == null || amount <= 0) return null;
 
     String? party;
@@ -169,7 +215,7 @@ class KanakkuParser {
     return ParsedTransaction(
       amount: amount,
       direction: direction,
-      accountLast4: _account.firstMatch(body)?.group(1),
+      accountLast4: accountLast4,
       balanceAfter: _num(_balance.firstMatch(body)?.group(1)),
       counterparty: party,
       bankHint: bank,

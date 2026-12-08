@@ -50,6 +50,12 @@ class KanakkuSettings {
   final bool budgetAlertsOn;
   final bool biometricUnlock;
 
+  // v1.3 (spec §3/§2.3): first-run capture onboarding + Gmail sync.
+  final bool onboardingDone;
+  final bool emailSyncOn;
+  final String emailSyncAccount; // '' when no account is connected
+  final int? emailLastSyncAt; // millis since epoch
+
   const KanakkuSettings({
     this.profileName = 'Guna',
     this.defaultPaymentMode = 'Cash',
@@ -70,6 +76,10 @@ class KanakkuSettings {
     this.overallMonthlyCapPaise,
     this.budgetAlertsOn = true,
     this.biometricUnlock = false,
+    this.onboardingDone = false,
+    this.emailSyncOn = false,
+    this.emailSyncAccount = '',
+    this.emailLastSyncAt,
   });
 
   KanakkuSettings copyWith({
@@ -94,6 +104,11 @@ class KanakkuSettings {
     bool clearOverallMonthlyCap = false,
     bool? budgetAlertsOn,
     bool? biometricUnlock,
+    bool? onboardingDone,
+    bool? emailSyncOn,
+    String? emailSyncAccount,
+    int? emailLastSyncAt,
+    bool clearEmailLastSyncAt = false,
   }) => KanakkuSettings(
     profileName: profileName ?? this.profileName,
     defaultPaymentMode: defaultPaymentMode ?? this.defaultPaymentMode,
@@ -119,6 +134,12 @@ class KanakkuSettings {
         : (overallMonthlyCapPaise ?? this.overallMonthlyCapPaise),
     budgetAlertsOn: budgetAlertsOn ?? this.budgetAlertsOn,
     biometricUnlock: biometricUnlock ?? this.biometricUnlock,
+    onboardingDone: onboardingDone ?? this.onboardingDone,
+    emailSyncOn: emailSyncOn ?? this.emailSyncOn,
+    emailSyncAccount: emailSyncAccount ?? this.emailSyncAccount,
+    emailLastSyncAt: clearEmailLastSyncAt
+        ? null
+        : (emailLastSyncAt ?? this.emailLastSyncAt),
   );
 
   Map<String, dynamic> toJson() => {
@@ -141,6 +162,10 @@ class KanakkuSettings {
     'overallMonthlyCapPaise': overallMonthlyCapPaise,
     'budgetAlertsOn': budgetAlertsOn,
     'biometricUnlock': biometricUnlock,
+    'onboardingDone': onboardingDone,
+    'emailSyncOn': emailSyncOn,
+    'emailSyncAccount': emailSyncAccount,
+    'emailLastSyncAt': emailLastSyncAt,
   };
 
   factory KanakkuSettings.fromJson(Map<String, dynamic> j) {
@@ -202,6 +227,12 @@ class KanakkuSettings {
       }(),
       budgetAlertsOn: flag('budgetAlertsOn', d.budgetAlertsOn),
       biometricUnlock: flag('biometricUnlock', d.biometricUnlock),
+      // v1.3: decode-with-defaults; a pre-v1.3 document simply has
+      // none of these keys and reads as not-onboarded / sync off.
+      onboardingDone: flag('onboardingDone', d.onboardingDone),
+      emailSyncOn: flag('emailSyncOn', d.emailSyncOn),
+      emailSyncAccount: str('emailSyncAccount', d.emailSyncAccount),
+      emailLastSyncAt: (j['emailLastSyncAt'] as num?)?.toInt(),
     );
   }
 }

@@ -16,10 +16,18 @@ void installCaptureChannelMock() {
       .setMockMethodCallHandler(_captureChannel, (call) async {
         switch (call.method) {
           case 'hasSmsPermission':
+          // v1.3: live-capture grant + fresh-install probe.
+          case 'hasLiveSmsPermission':
+          case 'isFreshInstall':
           case 'isNotificationAccessEnabled':
           case 'pinIsSet':
           case 'pinSet':
             return false;
+          case 'requestSmsPermission':
+            // v1.3 shape: each grant reported separately.
+            return <String, Object>{'read': false, 'live': false};
+          case 'storeHealth':
+            return <String>[];
           case 'pinVerify':
             // v1.0.4 counted-verify shape.
             return <String, Object>{'ok': false, 'lockoutSeconds': 0};
@@ -34,6 +42,8 @@ void installCaptureChannelMock() {
           case 'getStatement':
           case 'getCapturedSms':
           case 'getCapturedNotifications':
+          // v1.3: captured-email store reads back empty.
+          case 'getCapturedEmails':
             return '[]';
           case 'readSmsInbox':
             return <Object?>[];
@@ -62,6 +72,8 @@ void installCaptureChannelMock() {
           case 'setAlertState':
           case 'setSubscriptions':
           case 'setDailySummary':
+          // v1.3: captured-email store commit write.
+          case 'setCapturedEmails':
             return true;
           case 'shareCsv':
           case 'shareBytes':
@@ -70,7 +82,6 @@ void installCaptureChannelMock() {
           case 'postBudgetAlert':
           case 'biometricPrompt':
           case 'requestNotificationPermission':
-          case 'requestSmsPermission':
           case 'openMail':
           case 'wipeAll':
             return false;

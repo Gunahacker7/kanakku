@@ -37,6 +37,10 @@ object CaptureStore {
     private const val KEY_MIGRATED_V110 = "migrated_v110"
     private const val KEY_SUBSCRIPTIONS = "subscriptions_store"
     private const val KEY_MIGRATED_V120 = "migrated_v120"
+    private const val KEY_EMAIL = "email_store"
+    /** Suffix of the quarantine key that preserves an unreadable
+     * (undecryptable) document before a write replaces it (v1.3). */
+    private const val KEY_CORRUPT_SUFFIX = "_corrupt_backup"
     private const val MAX_ITEMS = 500
 
     private fun prefs(context: Context) =
@@ -49,12 +53,35 @@ object CaptureStore {
         return StoreCrypto.decrypt(raw, default)
     }
 
+    /**
+     * v1.3: if the value currently stored under [key] is encrypted
+     * but undecryptable (Keystore key lost — the audit N3/N4
+     * data-loss mode), copy it verbatim to a quarantine key BEFORE
+     * a write replaces it. Before this, a read of such a document
+     * returned the empty default and the next write overwrote the
+     * ciphertext with a fresh near-empty document — a silent,
+     * permanent wipe. The ciphertext is preserved on-device (it
+     * becomes readable again if the key ever returns) and
+     * [corruptDocs] surfaces that it exists.
+     */
+    private fun quarantineIfUnreadable(context: Context, key: String) {
+        val p = prefs(context)
+        val raw = p.getString(key, null) ?: return
+        if (!StoreCrypto.isUnreadable(raw)) return
+        val qKey = key + KEY_CORRUPT_SUFFIX
+        if (p.contains(qKey)) return
+        p.edit().putString(qKey, raw).commit()
+    }
+
     /** Writes a document key, encrypted. Returns the commit result. */
-    private fun putDocCommit(context: Context, key: String, value: String): Boolean =
-        prefs(context).edit()
+    private fun putDocCommit(context: Context, key: String, value: String): Boolean {
+        quarantineIfUnreadable(context, key)
+        return prefs(context).edit()
             .putString(key, StoreCrypto.encrypt(value)).commit()
+    }
 
     private fun putDoc(context: Context, key: String, value: String) {
+        quarantineIfUnreadable(context, key)
         prefs(context).edit()
             .putString(key, StoreCrypto.encrypt(value)).apply()
     }
@@ -65,7 +92,13 @@ object CaptureStore {
         val arr = JSONArray(getDoc(context, key, "[]"))
         arr.put(item)
         while (arr.length() > MAX_ITEMS) arr.remove(0)
-        putDoc(context, key, arr.toString())
+        // v1.3: COMMIT, not apply(). The append path runs inside
+        // the SMS receiver / notification listener processes, which
+        // the OS (ColorOS especially) routinely kills as soon as
+        // the callback returns — an async apply() flush could die
+        // with the process and the capture was lost. setManual /
+        // setRecurring already commit for exactly this reason.
+        putDocCommit(context, key, arr.toString())
     }
 
     fun appendSms(context: Context, sender: String, body: String, ts: Long) {
@@ -80,6 +113,46 @@ object CaptureStore {
 
     fun sms(context: Context): String = getDoc(context, KEY_SMS, "[]")
     fun notifications(context: Context): String = getDoc(context, KEY_NOTIF, "[]")
+
+    /** Captured bank-alert emails (JSON from Dart, v1.3, spec
+     * §2.3). The Gmail sync writes only messages that already
+     * parsed as a transaction or a card bill on-device, in the
+     * same {sender, body, ts} shape as the SMS archive (plus the
+     * Gmail message id). Commit write, like the manual store. */
+    fun emails(context: Context): String = getDoc(context, KEY_EMAIL, "[]")
+    fun setEmails(context: Context, json: String): Boolean =
+        putDocCommit(context, KEY_EMAIL, json)
+
+    /**
+     * Document keys whose stored value is currently undecryptable,
+     * plus keys with a quarantined unreadable copy. Surfaced in
+     * Settings (via the storeHealth channel) so a lost Keystore
+     * key is a visible state, not a silent wipe.
+     */
+    fun corruptDocs(context: Context): List<String> {
+        val out = mutableListOf<String>()
+        for ((key, value) in prefs(context).all) {
+            if (key.endsWith(KEY_CORRUPT_SUFFIX)) {
+                out.add(key.removeSuffix(KEY_CORRUPT_SUFFIX))
+            } else if (value is String && StoreCrypto.isUnreadable(value)) {
+                out.add(key)
+            }
+        }
+        return out.distinct().sorted()
+    }
+
+    /**
+     * True when nothing has ever been stored — no settings, no
+     * manual entries, no captures. Drives the first-run capture
+     * onboarding (v1.3, spec §3): an upgrade with existing data
+     * is never a fresh install, even though its settings document
+     * predates the onboarding flag.
+     */
+    fun isFreshInstall(context: Context): Boolean {
+        val p = prefs(context)
+        return !p.contains(KEY_SETTINGS) && !p.contains(KEY_MANUAL) &&
+            !p.contains(KEY_SMS) && !p.contains(KEY_NOTIF)
+    }
     fun manual(context: Context): String = getDoc(context, KEY_MANUAL, "[]")
     fun setManual(context: Context, json: String): Boolean =
         putDocCommit(context, KEY_MANUAL, json)

@@ -2,6 +2,10 @@
     <!-- Kanakku auto-capture: read bank SMS + receive new ones live. -->
     <uses-permission android:name="android.permission.READ_SMS"/>
     <uses-permission android:name="android.permission.RECEIVE_SMS"/>
+    <!-- v1.3 (spec §2.3): Gmail read-only sync — the only network
+         feature in the app. Used solely to fetch the user's own
+         bank alert mail with their Google sign-in. -->
+    <uses-permission android:name="android.permission.INTERNET"/>
     <!-- Daily summary notification (v0.5) + re-arming it after reboot. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>

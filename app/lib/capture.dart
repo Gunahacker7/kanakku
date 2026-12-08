@@ -10,6 +10,7 @@ import 'package:kanakku_parser/bills.dart';
 class CaptureService {
   static const _ch = MethodChannel('in.kanakku/capture');
 
+  /// READ_SMS — history import + inbox reads.
   Future<bool> hasSmsPermission() async {
     try {
       return await _ch.invokeMethod<bool>('hasSmsPermission') ?? false;
@@ -18,9 +19,80 @@ class CaptureService {
     }
   }
 
-  Future<bool> requestSmsPermission() async {
+  /// RECEIVE_SMS — the live capture receiver (v1.3). Tracked
+  /// separately from READ_SMS: before v1.3 the app only ever
+  /// checked READ_SMS and could report "SMS on" while live
+  /// capture was denied.
+  Future<bool> hasLiveSmsPermission() async {
     try {
-      return await _ch.invokeMethod<bool>('requestSmsPermission') ?? false;
+      return await _ch.invokeMethod<bool>('hasLiveSmsPermission') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Requests both SMS permissions and reports each grant on its
+  /// own (v1.3 — the native side used to collapse the result to
+  /// grantResults[0], i.e. READ_SMS only). A legacy bool answer
+  /// (older native build) reads as both-or-neither.
+  Future<SmsPermissionState> requestSmsPermissions() async {
+    try {
+      final r = await _ch.invokeMethod<dynamic>('requestSmsPermission');
+      if (r is Map) {
+        return SmsPermissionState(
+          read: r['read'] == true,
+          live: r['live'] == true,
+        );
+      }
+      final b = r == true;
+      return SmsPermissionState(read: b, live: b);
+    } catch (_) {
+      return const SmsPermissionState(read: false, live: false);
+    }
+  }
+
+  /// True only on a genuinely fresh install (nothing ever
+  /// stored). Drives the first-run capture onboarding (v1.3):
+  /// upgrades with existing data never see it.
+  Future<bool> isFreshInstall() async {
+    try {
+      return await _ch.invokeMethod<bool>('isFreshInstall') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Names of stored documents that are currently undecryptable
+  /// (Keystore key lost), or have a quarantined unreadable copy
+  /// (v1.3). Empty = healthy. Surfaced in Settings so the state
+  /// is visible instead of silently wiping data.
+  Future<List<String>> storeCorruptDocs() async {
+    try {
+      final r = await _ch.invokeMethod<List<dynamic>>('storeHealth');
+      return [for (final e in r ?? const []) e.toString()];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Captured bank-alert emails (v1.3, spec §2.3), written by the
+  /// Gmail sync in the same {sender, body, ts} JSON shape as the
+  /// SMS archive. '[]' when none.
+  Future<String> loadCapturedEmailsJson() async {
+    try {
+      return await _ch.invokeMethod<String>('getCapturedEmails') ?? '[]';
+    } catch (_) {
+      return '[]';
+    }
+  }
+
+  /// Persists the captured-email store (native commit write).
+  Future<bool> saveCapturedEmailsJson(String json) async {
+    try {
+      return await _ch.invokeMethod<bool>('setCapturedEmails', {
+            'json': json,
+          }) ??
+          false;
     } catch (_) {
       return false;
     }
@@ -41,7 +113,7 @@ class CaptureService {
     } catch (_) {}
   }
 
-  /// All raw messages from the three channels, pre-parse.
+  /// All raw messages from the four channels, pre-parse.
   Future<List<({String sender, String body, int ts, TxnSource source})>>
   rawMessages() async {
     final out = <({String sender, String body, int ts, TxnSource source})>[];
@@ -83,6 +155,21 @@ class CaptureService {
           body: title.isEmpty ? text : '$title $text',
           ts: (map['ts'] as num?)?.toInt() ?? 0,
           source: TxnSource.notification,
+        ));
+      }
+    } catch (_) {}
+    try {
+      // v1.3 (spec §2.3): Gmail-synced bank alerts join the same
+      // pipeline; dedupe collapses the ones SMS/notifications
+      // already delivered.
+      final eJson = await loadCapturedEmailsJson();
+      for (final m in jsonDecode(eJson) as List<dynamic>) {
+        final map = m as Map<String, dynamic>;
+        out.add((
+          sender: map['sender']?.toString() ?? '',
+          body: map['body']?.toString() ?? '',
+          ts: (map['ts'] as num?)?.toInt() ?? 0,
+          source: TxnSource.email,
         ));
       }
     } catch (_) {}
@@ -564,6 +651,21 @@ class CaptureService {
       return null;
     }
   }
+}
+
+/// The two SMS grants, reported separately (v1.3): [read] is
+/// READ_SMS (history import / inbox reads), [live] is RECEIVE_SMS
+/// (the live capture receiver).
+class SmsPermissionState {
+  final bool read;
+  final bool live;
+  const SmsPermissionState({required this.read, required this.live});
+
+  /// Any capture at all (history at minimum).
+  bool get any => read || live;
+
+  /// Full capture: history + live.
+  bool get full => read && live;
 }
 
 /// Outcome of the counted native PIN verify (v1.0.4).

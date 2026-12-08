@@ -52,13 +52,28 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "hasSmsPermission" -> result.success(hasSmsPermission())
+                    "hasLiveSmsPermission" -> result.success(hasLiveSmsPermission())
                     "requestSmsPermission" -> requestSmsPermission(result)
+                    "isFreshInstall" -> result.success(CaptureStore.isFreshInstall(this))
+                    "storeHealth" -> result.success(CaptureStore.corruptDocs(this))
                     "readSmsInbox" -> {
                         val limit = call.argument<Int>("limit") ?: 300
                         result.success(readSmsInbox(limit))
                     }
                     "getCapturedSms" -> result.success(CaptureStore.sms(this))
                     "getCapturedNotifications" -> result.success(CaptureStore.notifications(this))
+                    "getCapturedEmails" -> result.success(CaptureStore.emails(this))
+                    "setCapturedEmails" -> {
+                        // Commit write like setManual (the sync
+                        // must not report success for a lost write).
+                        val json = call.argument<String>("json") ?: "[]"
+                        Thread {
+                            val saved = runCatching {
+                                CaptureStore.setEmails(this@MainActivity, json)
+                            }.getOrDefault(false)
+                            runOnUiThread { result.success(saved) }
+                        }.start()
+                    }
                     "getManual" -> result.success(CaptureStore.manual(this))
                     "setManual" -> {
                         val json = call.argument<String>("json") ?: "[]"
@@ -272,13 +287,27 @@ class MainActivity : FlutterActivity() {
         )
     }
 
+    /** READ_SMS: history import + inbox reads. */
     private fun hasSmsPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) ==
             PackageManager.PERMISSION_GRANTED
 
+    /** RECEIVE_SMS: the live capture receiver (v1.3). Reported
+     * separately — before this, the app checked READ_SMS only and
+     * could show "SMS on" while live capture was actually denied. */
+    private fun hasLiveSmsPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECEIVE_SMS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    /** The two SMS grants as the Dart side consumes them. */
+    private fun smsPermissionState(): Map<String, Boolean> = mapOf(
+        "read" to hasSmsPermission(),
+        "live" to hasLiveSmsPermission()
+    )
+
     private fun requestSmsPermission(result: MethodChannel.Result) {
-        if (hasSmsPermission()) {
-            result.success(true)
+        if (hasSmsPermission() && hasLiveSmsPermission()) {
+            result.success(smsPermissionState())
             return
         }
         pendingPermissionResult = result
@@ -294,9 +323,22 @@ class MainActivity : FlutterActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == smsPermissionRequest) {
-            val granted = grantResults.isNotEmpty() &&
-                grantResults[0] == PackageManager.PERMISSION_GRANTED
-            pendingPermissionResult?.success(granted)
+            // v1.3: evaluate EACH grant on its own. The old code
+            // read only grantResults[0] (READ_SMS) and reported it
+            // as the result for both permissions.
+            val grants = mutableMapOf<String, Boolean>()
+            for (i in permissions.indices) {
+                grants[permissions[i]] =
+                    grantResults.getOrNull(i) == PackageManager.PERMISSION_GRANTED
+            }
+            pendingPermissionResult?.success(
+                mapOf(
+                    "read" to (grants[Manifest.permission.READ_SMS]
+                        ?: hasSmsPermission()),
+                    "live" to (grants[Manifest.permission.RECEIVE_SMS]
+                        ?: hasLiveSmsPermission())
+                )
+            )
             pendingPermissionResult = null
         }
         if (requestCode == notifPermissionRequest) {

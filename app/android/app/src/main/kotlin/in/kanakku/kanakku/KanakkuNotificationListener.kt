@@ -46,9 +46,23 @@ class KanakkuNotificationListener : NotificationListenerService() {
             "com.sbi.SBIFreedomPlus", // SBI
             "com.axis.mobile", // Axis
             "com.kotak811mobilebankingapp.instantsavingsupiscanandpayrecharge", // Kotak 811
+            "com.kotak.mahindra.bank", // Kotak (main app, v1.3)
             "com.yesbank.YESMOBILE", // Yes Bank
             "com.fss.hdfcbank", // HDFC
             "com.hdfcbank.android.now", // HDFC NOW
+            // v1.3: the remaining parser-target banks whose apps
+            // were missing from the list, so their notifications
+            // never reached the parser at all.
+            "com.infrasofttech.indianBank", // Indian Bank (IndOASIS)
+            "com.canarabank.mobility", // Canara Bank (ai1)
+            "com.FSS.pnb", // PNB (PNB ONE)
+            "com.bankofbaroda.mconnect", // Bank of Baroda (bob World)
+            // v1.3 stopgap: Gmail notifications carry bank alert
+            // mail (sender + subject + snippet) into the parser
+            // until the Gmail API sync (spec §2.3) is configured.
+            // The finance-text gate below still applies, so only
+            // amount+keyword mail notifications are archived.
+            "com.google.android.gm", // Gmail
         )
 
         fun isFinancePackage(pkg: String): Boolean = pkg in KNOWN

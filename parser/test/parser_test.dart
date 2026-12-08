@@ -88,6 +88,26 @@ void main() {
       expect(t, isNull);
     });
 
+    test('OTP code with full transaction shape is still rejected', () {
+      // v1.3: the code value is what makes this an OTP message —
+      // amount + verb + account must not rescue it.
+      final t = KanakkuParser.parse(
+        'OTP is 654321. Rs.500.00 will be debited from A/c XX1234 '
+        'on approval. Valid for 10 mins.',
+        sender: 'VM-YESBNK',
+      );
+      expect(t, isNull);
+    });
+
+    test('OTP words without amount/account shape are rejected', () {
+      final t = KanakkuParser.parse(
+        'Do not share your OTP with anyone. Bank never asks for it. '
+        'Rs.750.00 was debited.',
+        sender: 'VM-YESBNK',
+      );
+      expect(t, isNull);
+    });
+
     test('Promo is rejected', () {
       final t = KanakkuParser.parse(
         'Congratulations! You have won a pre-approved loan of Rs.5,00,000. Apply now!',
@@ -105,6 +125,31 @@ void main() {
     });
   });
 
+  group('fraud-warning lines (v1.3)', () {
+    test('debit alert carrying a do-not-share-OTP warning parses', () {
+      final t = KanakkuParser.parse(
+        'Rs.250.00 has been debited from your A/c XX1234 on 12-10-2026. '
+        'Avl Bal: Rs.5,432.10. Do not share your OTP with anyone. '
+        'Bank never calls to ask for it.',
+        sender: 'VM-YESBNK',
+      );
+      expect(t, isNotNull);
+      expect(t!.amount, 250.00);
+      expect(t.direction, TxnDirection.debit);
+      expect(t.accountLast4, '1234');
+    });
+
+    test('credit alert carrying a never-share warning parses', () {
+      final t = KanakkuParser.parse(
+        'INR 1,000.00 credited to your A/c XX9012 on 12-Oct-26. '
+        'Never share your account details or OTP with anyone.',
+        sender: 'VM-ICICIB',
+      );
+      expect(t, isNotNull);
+      expect(t!.direction, TxnDirection.credit);
+    });
+  });
+
   group('dedupe', () {
     test('same txn from SMS and notification shares a key', () {
       const body =
@@ -112,6 +157,59 @@ void main() {
       final a = KanakkuParser.parse(body, source: TxnSource.sms);
       final b = KanakkuParser.parse(body, source: TxnSource.notification);
       expect(a!.dedupeKey, b!.dedupeKey);
+    });
+
+    test('same txn arriving twice in one day shares a key', () {
+      const body = 'Rs.100.00 debited from A/c XX5678 at STORE.';
+      final a = KanakkuParser.parse(
+        body,
+        source: TxnSource.sms,
+        receivedAt: DateTime(2026, 10, 12, 9, 15),
+      );
+      final b = KanakkuParser.parse(
+        body,
+        source: TxnSource.email,
+        receivedAt: DateTime(2026, 10, 12, 21, 40),
+      );
+      expect(a!.dedupeKey, b!.dedupeKey);
+    });
+
+    test('v1.3: a debit and an equal credit do not collapse', () {
+      final debit = KanakkuParser.parse(
+        'Rs.100.00 debited from A/c XX5678 at STORE.',
+        receivedAt: DateTime(2026, 10, 12, 9, 15),
+      );
+      final credit = KanakkuParser.parse(
+        'Rs.100.00 credited to A/c XX5678 as refund.',
+        receivedAt: DateTime(2026, 10, 12, 10, 15),
+      );
+      expect(debit!.dedupeKey, isNot(credit!.dedupeKey));
+    });
+
+    test('v1.3: same-amount debits on different days do not collapse', () {
+      const body = 'Rs.100.00 debited from A/c XX5678 at STORE.';
+      final a = KanakkuParser.parse(
+        body,
+        receivedAt: DateTime(2026, 10, 12, 9, 15),
+      );
+      final b = KanakkuParser.parse(
+        body,
+        receivedAt: DateTime(2026, 10, 13, 9, 15),
+      );
+      expect(a!.dedupeKey, isNot(b!.dedupeKey));
+    });
+
+    test('identityKey keeps the original formula (entry-id stability)', () {
+      final t = KanakkuParser.parse(
+        'Rs.499.00 debited from A/c XX5678. UPI Ref No 512345678901.',
+        receivedAt: DateTime(2026, 10, 12, 9, 15),
+      );
+      expect(t!.identityKey, '499.00|5678|512345678901');
+      final nextDay = KanakkuParser.parse(
+        'Rs.499.00 debited from A/c XX5678. UPI Ref No 512345678901.',
+        receivedAt: DateTime(2026, 10, 13, 9, 15),
+      );
+      expect(nextDay!.identityKey, t.identityKey);
     });
   });
 }

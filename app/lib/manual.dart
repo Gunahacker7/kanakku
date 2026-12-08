@@ -74,11 +74,18 @@ String fnv1a(String s) {
 }
 
 /// Stable identity of any transaction (captured, manual, generated,
-/// statement): parser dedupe key + timestamp + raw-body hash. The
+/// statement): parser identity key + timestamp + raw-body hash. The
 /// removed-store, split records and recurring capture keys all speak
 /// in these ids.
+///
+/// v1.3: built from [ParsedTransaction.identityKey] — the frozen
+/// pre-v1.3 formula — NOT from dedupeKey. v1.3 widened dedupeKey
+/// (direction + day) to stop distinct same-amount transactions
+/// collapsing, but ids of already-known transactions must not move:
+/// a moved id would resurrect user-removed entries and orphan the
+/// recurring engine's stored capture keys.
 String entryId(ParsedTransaction t) =>
-    '${t.dedupeKey}|${t.receivedAt.millisecondsSinceEpoch}|${fnv1a(t.rawBody)}';
+    '${t.identityKey}|${t.receivedAt.millisecondsSinceEpoch}|${fnv1a(t.rawBody)}';
 
 /// Timestamp for a manual entry saved with the v0.9 date option:
 /// the user-picked calendar [picked] date combined with the current
